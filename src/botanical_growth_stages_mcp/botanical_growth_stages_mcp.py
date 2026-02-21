@@ -27,6 +27,7 @@ and botanical illustration tradition.
 from fastmcp import FastMCP
 import json
 import math
+import re
 from typing import Dict, List, Any, Optional
 
 mcp = FastMCP("Botanical Growth Stages")
@@ -1219,6 +1220,149 @@ def generate_botanical_sequence_prompts(
                           "state": {k: round(v, 4) for k, v in ks.items()}})
     return json.dumps({"preset": preset_name, "period": period,
                        "keyframe_count": keyframe_count, "keyframes": keyframes}, indent=2)
+
+
+# ============================================================================
+# AESTHETIC DECOMPOSITION — inverse pipeline: text description → 5D coordinates
+# Layer 2: deterministic keyword matching against visual_types, 0 LLM tokens
+# ============================================================================
+
+_STOP = frozenset("a an the in on at to of for with by from and or but as is are was were be been being has have had do does did no not all its this that into over".split())
+
+def _dec_tokenize(text: str):
+    lower = text.lower()
+    words = set(re.findall(r'[a-z]+(?:-[a-z]+)*', lower))
+    return words, lower
+
+def _dec_fragments(keyword: str) -> list:
+    ws = keyword.lower().split()
+    frags = []
+    if len(ws) >= 3: frags.append(keyword.lower())
+    for win in (4, 3, 2):
+        for i in range(len(ws) - win + 1):
+            chunk = ws[i:i+win]
+            if any(len(w) > 3 and w not in _STOP for w in chunk):
+                frags.append(' '.join(chunk))
+    return frags
+
+def _dec_score_type(vtype_data: dict, words: set, full_text: str) -> tuple:
+    score, matched = 0.0, []
+    # keyword fragments
+    for kw in vtype_data.get("keywords", []):
+        best_s, best_f = 0.0, None
+        for frag in _dec_fragments(kw):
+            if frag in full_text:
+                if 1.0 > best_s: best_s, best_f = 1.0, frag
+            else:
+                fw = set(frag.split()) - _STOP
+                if fw:
+                    ov = len(fw & words) / len(fw)
+                    ws = ov * 0.3
+                    if ws > best_s: best_s, best_f = ws, frag
+        if best_f and best_s > 0:
+            score += best_s; matched.append(best_f)
+    # optical properties
+    for pv in vtype_data.get("optical", {}).values():
+        pw = set(pv.lower().replace('_', ' ').split())
+        ov = len(pw & words)
+        if ov: score += 0.5 * (ov / len(pw)); matched.append(f"optical:{pv}")
+    # color associations
+    for col in vtype_data.get("color_associations", []):
+        cl = col.lower()
+        if cl in full_text:
+            score += 0.4; matched.append(f"color:{col}")
+        else:
+            cw = set(cl.split()) - _STOP
+            if cw and len(cw & words) > 0:
+                score += 0.2 * (len(cw & words) / len(cw))
+    return score, matched
+
+def _dec_softmax(scores: dict, temp: float = 1.5) -> dict:
+    if not scores or max(scores.values()) == 0:
+        n = len(scores)
+        return {k: 1.0/n for k in scores} if n else {}
+    mx = max(scores.values())
+    exps = {k: math.exp((v - mx) / temp) for k, v in scores.items()}
+    tot = sum(exps.values())
+    return {k: v/tot for k, v in exps.items()}
+
+def _dec_botanical(description: str) -> dict:
+    """Core decomposition: text → 5D botanical coordinates. Deterministic, 0 tokens."""
+    words, full_text = _dec_tokenize(description)
+    type_scores, all_matched, optical_matches, color_matches = {}, [], {}, []
+    for vid, vd in BOTANICAL_VISUAL_TYPES.items():
+        sc, mt = _dec_score_type(vd, words, full_text)
+        type_scores[vid] = sc
+        all_matched.extend(mt)
+        for m in mt:
+            if m.startswith("optical:"):
+                val = m.split(":", 1)[1]
+                for pn, pval in vd.get("optical", {}).items():
+                    if pval == val: optical_matches[pn] = val
+    color_matches = [m.split(":", 1)[1] for m in all_matched if m.startswith("color:")]
+    max_score = max(type_scores.values()) if type_scores else 0
+    n_kw = max((len(vd.get("keywords", [])) for vd in BOTANICAL_VISUAL_TYPES.values()), default=5)
+    max_possible = n_kw * 1.0 + 3 * 0.5 + 5 * 0.4  # keywords + optical + colors
+    confidence = min(1.0, max_score / max_possible) if max_possible > 0 else 0.0
+    if confidence < 0.05:
+        return {"domain_id": "botanical_growth", "coordinates": {p: 0.5 for p in BOTANICAL_PARAMETER_NAMES},
+                "confidence": 0.0, "nearest_type": "", "type_scores": type_scores,
+                "matched_fragments": [], "optical_match": {}, "color_matches": []}
+    weights = _dec_softmax(type_scores)
+    coords = {p: 0.0 for p in BOTANICAL_PARAMETER_NAMES}
+    for vid, vd in BOTANICAL_VISUAL_TYPES.items():
+        w = weights.get(vid, 0)
+        if w > 0:
+            for p in BOTANICAL_PARAMETER_NAMES:
+                coords[p] += w * vd["center"].get(p, 0)
+    coords = {k: round(v, 4) for k, v in coords.items()}
+    nearest = max(type_scores, key=type_scores.get)
+    nc = BOTANICAL_VISUAL_TYPES[nearest]["center"]
+    dist = math.sqrt(sum((coords.get(p, 0) - nc.get(p, 0))**2 for p in BOTANICAL_PARAMETER_NAMES))
+    unique_frags = list(dict.fromkeys(m for m in all_matched if not m.startswith(("optical:", "color:"))))
+    return {"domain_id": "botanical_growth", "coordinates": coords,
+            "confidence": round(confidence, 4), "nearest_type": nearest,
+            "nearest_type_distance": round(dist, 4),
+            "type_scores": {k: round(v, 3) for k, v in type_scores.items()},
+            "type_weights": {k: round(v, 4) for k, v in weights.items()},
+            "matched_fragments": unique_frags[:10],
+            "optical_match": optical_matches, "color_matches": color_matches}
+
+@mcp.tool()
+def decompose_botanical_from_description(description: str) -> str:
+    """Decompose text description into botanical 5D coordinates. Layer 2 (0 tokens).
+
+    Inverse of prompt generation: takes an image description (from Claude vision
+    or user text) and recovers the botanical growth parameter coordinates that
+    best match, using keyword matching against the 6 visual vocabulary types.
+
+    Args:
+        description: Text describing a botanical scene or image.
+
+    Returns:
+        JSON with coordinates, confidence, nearest_type, matched_fragments.
+        Confidence measures how much botanical vocabulary is present (0-1).
+    """
+    return json.dumps(_dec_botanical(description), indent=2)
+
+@mcp.tool()
+def validate_botanical_decomposition_fidelity() -> str:
+    """Round-trip fidelity test: visual type keywords → decompose → compare to centers. Layer 2 (0 tokens)."""
+    results = []
+    for vid, vd in BOTANICAL_VISUAL_TYPES.items():
+        desc = ". ".join(vd["keywords"])
+        r = _dec_botanical(desc)
+        errs = {p: round(abs(vd["center"].get(p, 0) - r["coordinates"].get(p, 0)), 4) for p in BOTANICAL_PARAMETER_NAMES}
+        avg_err = sum(errs.values()) / len(errs)
+        results.append({"type_id": vid, "correct_nearest": r["nearest_type"] == vid,
+                         "reconstruction_error": round(avg_err, 4), "confidence": r["confidence"],
+                         "matched_count": len(r["matched_fragments"]), "param_errors": errs})
+    correct = sum(1 for r in results if r["correct_nearest"])
+    avg_e = sum(r["reconstruction_error"] for r in results) / len(results)
+    return json.dumps({"domain_id": "botanical_growth", "total_types": len(results),
+                        "nearest_accuracy": round(correct / len(results), 3),
+                        "mean_reconstruction_error": round(avg_e, 4),
+                        "per_type_results": results}, indent=2)
 
 
 # ============================================================================
